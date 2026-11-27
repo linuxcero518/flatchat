@@ -35,4 +35,4 @@ ctest --output-on-failure
 
 ## Licencia
 
-Este proyecto se distribuye bajo la licencia MIT. Consulta los términos completos en [https://opensource.org/license/mit](https://opensource.org/license/mit).
+Este proyecto se distribuye bajo la licencia GPL-v3-or-later.
