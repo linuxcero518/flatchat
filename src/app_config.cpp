@@ -15,6 +15,21 @@ std::filesystem::path home_directory() {
     return std::filesystem::path(".");
 }
 
+std::string provider_to_string(ApiProvider provider) {
+    switch (provider) {
+        case ApiProvider::Google: return "google";
+        case ApiProvider::OpenAI: return "openai";
+    }
+    return "openai";
+}
+
+ApiProvider provider_from_string(const std::string& raw) {
+    if (raw == "google") {
+        return ApiProvider::Google;
+    }
+    return ApiProvider::OpenAI;
+}
+
 } // namespace
 
 std::filesystem::path AppConfig::default_config_path() {
@@ -53,9 +68,12 @@ bool AppConfig::load_from_file(const std::filesystem::path& config_path) {
         nlohmann::json j;
         input >> j;
 
+        provider = provider_from_string(j.value("provider", std::string("openai")));
+
         endpoint_url = j.value("endpoint_url", endpoint_url);
         model = j.value("model", model);
         api_key = j.value("api_key", api_key);
+        google_api_key = j.value("google_api_key", google_api_key);
         system_prompt = j.value("system_prompt", system_prompt);
 
         max_context_tokens = j.value("max_context_tokens", max_context_tokens);
@@ -85,9 +103,11 @@ bool AppConfig::save_to_file(const std::filesystem::path& config_path) const {
     }
 
     const nlohmann::json j{
+        {"provider", provider_to_string(provider)},
         {"endpoint_url", endpoint_url},
         {"model", model},
         {"api_key", api_key},
+        {"google_api_key", google_api_key},
         {"system_prompt", system_prompt},
         {"max_context_tokens", max_context_tokens},
         {"reserved_output_tokens", reserved_output_tokens},

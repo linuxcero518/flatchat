@@ -6,11 +6,20 @@
 
 namespace flatchat {
 
+// Selects which provider-specific request/response format LlmClient uses.
+enum class ApiProvider {
+    OpenAI,
+    Google
+};
+
 // Holds runtime settings for the local LLM client and token/rate budgets.
 struct AppConfig {
+    ApiProvider provider = ApiProvider::OpenAI;
+
     std::string endpoint_url = "https://api.openai.com/v1/chat/completions";
     std::string model = "gpt-4o-mini";
     std::string api_key;
+    std::string google_api_key;
     std::string system_prompt = "You are a concise and helpful assistant.";
 
     std::size_t max_context_tokens = 8192;

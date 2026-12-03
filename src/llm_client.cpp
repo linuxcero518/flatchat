@@ -56,23 +56,12 @@ std::string extract_api_error(const std::string& raw_body, long http_status) {
     return "HTTP request failed with status " + std::to_string(http_status);
 }
 
-} // namespace
+// ---------------------------------------------------------------------------
+// OpenAI-compatible helpers
+// ---------------------------------------------------------------------------
 
-LlmResponse LlmClient::send_chat_completion(
-    const AppConfig& config,
-    const std::vector<ChatMessage>& context_messages) const {
-    LlmResponse result;
-
-    if (config.endpoint_url.empty()) {
-        result.error_message = "Endpoint URL is empty.";
-        return result;
-    }
-
-    if (config.model.empty()) {
-        result.error_message = "Model name is empty.";
-        return result;
-    }
-
+nlohmann::json build_body_openai(const AppConfig& config,
+                                 const std::vector<ChatMessage>& context_messages) {
     nlohmann::json messages_json = nlohmann::json::array();
     for (const auto& msg : context_messages) {
         messages_json.push_back({
@@ -91,6 +80,137 @@ LlmResponse LlmClient::send_chat_completion(
         payload["max_tokens"] = config.reserved_output_tokens;
     }
 
+    return payload;
+}
+
+std::string parse_openai(const nlohmann::json& response_json) {
+    if (!response_json.contains("choices") || !response_json["choices"].is_array() ||
+        response_json["choices"].empty()) {
+        return {};
+    }
+
+    const auto& first_choice = response_json["choices"][0];
+    if (!first_choice.contains("message") || !first_choice["message"].is_object() ||
+        !first_choice["message"].contains("content") ||
+        !first_choice["message"]["content"].is_string()) {
+        return {};
+    }
+
+    return first_choice["message"]["content"].get<std::string>();
+}
+
+// ---------------------------------------------------------------------------
+// Google Gemini helpers
+// ---------------------------------------------------------------------------
+
+std::string build_url_google(const AppConfig& config) {
+    // Gemini expects: /v1beta/models/{model}:generateContent
+    // The user only types the model name (e.g. "gemini-2.5-flash").
+    return "https://generativelanguage.googleapis.com/v1beta/models/" +
+           config.model + ":generateContent";
+}
+
+nlohmann::json build_body_google(const AppConfig& config,
+                                 const std::vector<ChatMessage>& context_messages) {
+    nlohmann::json contents = nlohmann::json::array();
+
+    for (const auto& msg : context_messages) {
+        // Gemini uses "user" and "model" roles; map "assistant" -> "model".
+        std::string role = (msg.role == "assistant") ? "model" : msg.role;
+        if (role == "system") {
+            // System prompt is handled separately via systemInstruction.
+            continue;
+        }
+
+        contents.push_back({
+            {"role", role},
+            {"parts", nlohmann::json::array({{{"text", msg.content}}})}
+        });
+    }
+
+    nlohmann::json payload{
+        {"contents", std::move(contents)}
+    };
+
+    if (!config.system_prompt.empty()) {
+        payload["systemInstruction"] = {
+            {"parts", nlohmann::json::array({{{"text", config.system_prompt}}})}
+        };
+    }
+
+    if (config.reserved_output_tokens > 0) {
+        payload["generationConfig"] = {
+            {"maxOutputTokens", config.reserved_output_tokens}
+        };
+    }
+
+    return payload;
+}
+
+std::string parse_google(const nlohmann::json& response_json) {
+    if (!response_json.contains("candidates") || !response_json["candidates"].is_array() ||
+        response_json["candidates"].empty()) {
+        return {};
+    }
+
+    const auto& first_candidate = response_json["candidates"][0];
+    if (!first_candidate.contains("content") || !first_candidate["content"].is_object() ||
+        !first_candidate["content"].contains("parts") ||
+        !first_candidate["content"]["parts"].is_array() ||
+        first_candidate["content"]["parts"].empty()) {
+        return {};
+    }
+
+    const auto& first_part = first_candidate["content"]["parts"][0];
+    if (!first_part.contains("text") || !first_part["text"].is_string()) {
+        return {};
+    }
+
+    return first_part["text"].get<std::string>();
+}
+
+void extract_usage_google(const nlohmann::json& response_json, LlmResponse& result) {
+    if (!response_json.contains("usageMetadata") ||
+        !response_json["usageMetadata"].is_object()) {
+        return;
+    }
+    const auto& usage = response_json["usageMetadata"];
+    result.prompt_tokens = usage.value("promptTokenCount", std::size_t{0});
+    result.completion_tokens = usage.value("candidatesTokenCount", std::size_t{0});
+}
+
+} // namespace
+
+LlmResponse LlmClient::send_chat_completion(
+    const AppConfig& config,
+    const std::vector<ChatMessage>& context_messages) const {
+    LlmResponse result;
+
+    if (config.model.empty()) {
+        result.error_message = "Model name is empty.";
+        return result;
+    }
+
+    const bool is_google = (config.provider == ApiProvider::Google);
+
+    if (!is_google && config.endpoint_url.empty()) {
+        result.error_message = "Endpoint URL is empty.";
+        return result;
+    }
+
+    // Resolve URL and API key depending on provider.
+    const std::string url = is_google ? build_url_google(config) : config.endpoint_url;
+
+    std::string api_key = config.api_key;
+    if (is_google) {
+        // Prefer the dedicated Google key; fall back to the shared key for backwards compatibility.
+        api_key = !config.google_api_key.empty() ? config.google_api_key : config.api_key;
+    }
+
+    // Build body depending on provider.
+    const nlohmann::json payload = is_google
+        ? build_body_google(config, context_messages)
+        : build_body_openai(config, context_messages);
     const std::string request_body = payload.dump();
 
     UniqueCurlHandle curl(curl_easy_init());
@@ -102,8 +222,10 @@ LlmResponse LlmClient::send_chat_completion(
     curl_slist* raw_headers = nullptr;
     raw_headers = curl_slist_append(raw_headers, "Content-Type: application/json");
     raw_headers = curl_slist_append(raw_headers, "Accept: application/json");
-    if (!config.api_key.empty()) {
-        const std::string auth_header = "Authorization: Bearer " + config.api_key;
+    if (!api_key.empty()) {
+        const std::string auth_header = is_google
+            ? ("x-goog-api-key: " + api_key)
+            : ("Authorization: Bearer " + api_key);
         raw_headers = curl_slist_append(raw_headers, auth_header.c_str());
     }
     UniqueCurlSlist headers(raw_headers);
@@ -111,7 +233,7 @@ LlmResponse LlmClient::send_chat_completion(
     std::string response_body;
     char error_buffer[CURL_ERROR_SIZE] = {0};
 
-    curl_easy_setopt(curl.get(), CURLOPT_URL, config.endpoint_url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
     curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, request_body.c_str());
@@ -143,27 +265,28 @@ LlmResponse LlmClient::send_chat_completion(
     try {
         const auto response_json = nlohmann::json::parse(response_body);
 
-        if (response_json.contains("usage") && response_json["usage"].is_object()) {
-            const auto& usage = response_json["usage"];
-            result.prompt_tokens = usage.value("prompt_tokens", std::size_t{0});
-            result.completion_tokens = usage.value("completion_tokens", std::size_t{0});
+        if (is_google) {
+            extract_usage_google(response_json, result);
+            result.assistant_text = parse_google(response_json);
+            if (result.assistant_text.empty()) {
+                result.error_message =
+                    "Google response did not contain a usable text part.";
+                return result;
+            }
+        } else {
+            if (response_json.contains("usage") && response_json["usage"].is_object()) {
+                const auto& usage = response_json["usage"];
+                result.prompt_tokens = usage.value("prompt_tokens", std::size_t{0});
+                result.completion_tokens = usage.value("completion_tokens", std::size_t{0});
+            }
+            result.assistant_text = parse_openai(response_json);
+            if (result.assistant_text.empty()) {
+                result.error_message =
+                    "OpenAI response did not contain message content.";
+                return result;
+            }
         }
 
-        if (!response_json.contains("choices") || !response_json["choices"].is_array() ||
-            response_json["choices"].empty()) {
-            result.error_message = "API response did not contain any choices.";
-            return result;
-        }
-
-        const auto& first_choice = response_json["choices"][0];
-        if (!first_choice.contains("message") || !first_choice["message"].is_object() ||
-            !first_choice["message"].contains("content") ||
-            !first_choice["message"]["content"].is_string()) {
-            result.error_message = "API response choice did not contain message content.";
-            return result;
-        }
-
-        result.assistant_text = first_choice["message"]["content"].get<std::string>();
         result.ok = true;
         return result;
     } catch (const nlohmann::json::exception& ex) {

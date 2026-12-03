@@ -80,7 +80,8 @@ label {
 entry,
 spinbutton,
 textview,
-textview text {
+textview text,
+combobox button {
     background-color: #282a2c;
     color: #ffffff;
     caret-color: #ffffff;
@@ -89,7 +90,8 @@ textview text {
 
 entry:focus,
 spinbutton:focus,
-textview:focus {
+textview:focus,
+combobox button:focus {
     border-color: #8ab4f8;
 }
 
@@ -216,6 +218,20 @@ GtkWidget* make_icon_tab_button(const char* icon_name, const char* fallback_labe
     return button;
 }
 
+// Shows or hides a label+widget pair, keeping show_all() from forcing them visible.
+void set_pair_visible(GtkWidget* label, GtkWidget* widget, bool visible) {
+    gtk_widget_set_no_show_all(label, visible ? FALSE : TRUE);
+    gtk_widget_set_no_show_all(widget, visible ? FALSE : TRUE);
+
+    if (visible) {
+        gtk_widget_show(label);
+        gtk_widget_show(widget);
+    } else {
+        gtk_widget_hide(label);
+        gtk_widget_hide(widget);
+    }
+}
+
 } // namespace
 
 MainWindow::MainWindow(GtkApplication* app,
@@ -235,6 +251,7 @@ MainWindow::MainWindow(GtkApplication* app,
     apply_css();
     build_ui();
     populate_settings_fields();
+    update_provider_sensitivity();
     rebuild_history_list();
     render_full_history();
     refresh_context_status();
@@ -246,6 +263,8 @@ void MainWindow::show() {
     gtk_revealer_set_reveal_child(
         GTK_REVEALER(left_drawer_revealer_),
         active_drawer_page_ != DrawerPage::None ? TRUE : FALSE);
+    // Re-apply visibility after show_all, which forces all widgets visible.
+    update_provider_sensitivity();
     scroll_chat_to_bottom();
 }
 
@@ -360,7 +379,17 @@ void MainWindow::build_ui() {
     gtk_widget_set_halign(settings_title, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(settings_box), settings_title, FALSE, FALSE, 2);
 
-    gtk_box_pack_start(GTK_BOX(settings_box), make_field_label("Endpoint URL"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(settings_box), make_field_label("Provider"), FALSE, FALSE, 0);
+    provider_combo_ = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(provider_combo_), "OpenAI");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(provider_combo_), "Google");
+    g_signal_connect(
+        provider_combo_, "changed", G_CALLBACK(&MainWindow::on_provider_changed), this);
+    gtk_box_pack_start(GTK_BOX(settings_box), provider_combo_, FALSE, FALSE, 0);
+
+    endpoint_label_ = make_field_label("Endpoint URL");
+    gtk_box_pack_start(GTK_BOX(settings_box), endpoint_label_, FALSE, FALSE, 0);
+
     endpoint_entry_ = gtk_entry_new();
     gtk_entry_set_placeholder_text(
         GTK_ENTRY(endpoint_entry_), "https://api.openai.com/v1/chat/completions");
@@ -371,25 +400,41 @@ void MainWindow::build_ui() {
     gtk_entry_set_placeholder_text(GTK_ENTRY(model_entry_), "gpt-4o-mini");
     gtk_box_pack_start(GTK_BOX(settings_box), model_entry_, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(settings_box), make_field_label("API Key"), FALSE, FALSE, 0);
+    api_key_label_ = make_field_label("OpenAI API Key");
+    gtk_box_pack_start(GTK_BOX(settings_box), api_key_label_, FALSE, FALSE, 0);
+
     api_key_entry_ = gtk_entry_new();
     gtk_entry_set_visibility(GTK_ENTRY(api_key_entry_), FALSE);
     gtk_entry_set_placeholder_text(GTK_ENTRY(api_key_entry_), "sk-...");
     gtk_box_pack_start(GTK_BOX(settings_box), api_key_entry_, FALSE, FALSE, 0);
 
+    google_api_key_label_ = make_field_label("Google API Key");
+    gtk_box_pack_start(GTK_BOX(settings_box), google_api_key_label_, FALSE, FALSE, 0);
+
+    google_api_key_entry_ = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(google_api_key_entry_), FALSE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(google_api_key_entry_), "AIza...");
+    gtk_box_pack_start(GTK_BOX(settings_box), google_api_key_entry_, FALSE, FALSE, 0);
+
     gtk_box_pack_start(
         GTK_BOX(settings_box), make_field_label("Max Context Tokens"), FALSE, FALSE, 0);
     max_context_spin_ = gtk_spin_button_new_with_range(512.0, 262144.0, 256.0);
+    g_signal_connect(
+        max_context_spin_, "scroll-event", G_CALLBACK(&MainWindow::on_spin_scroll_blocked), this);
     gtk_box_pack_start(GTK_BOX(settings_box), max_context_spin_, FALSE, FALSE, 0);
 
     gtk_box_pack_start(
         GTK_BOX(settings_box), make_field_label("Reserved Output Tokens"), FALSE, FALSE, 0);
     reserved_output_spin_ = gtk_spin_button_new_with_range(64.0, 32768.0, 64.0);
+    g_signal_connect(
+        reserved_output_spin_, "scroll-event", G_CALLBACK(&MainWindow::on_spin_scroll_blocked), this);
     gtk_box_pack_start(GTK_BOX(settings_box), reserved_output_spin_, FALSE, FALSE, 0);
 
     gtk_box_pack_start(
         GTK_BOX(settings_box), make_field_label("Max Requests / Min"), FALSE, FALSE, 0);
     max_rpm_spin_ = gtk_spin_button_new_with_range(1.0, 600.0, 1.0);
+    g_signal_connect(
+        max_rpm_spin_, "scroll-event", G_CALLBACK(&MainWindow::on_spin_scroll_blocked), this);
     gtk_box_pack_start(GTK_BOX(settings_box), max_rpm_spin_, FALSE, FALSE, 0);
 
     gtk_box_pack_start(GTK_BOX(settings_box), make_field_label("System Prompt"), FALSE, FALSE, 0);
@@ -521,6 +566,21 @@ void MainWindow::set_drawer_page(DrawerPage page) {
     }
 }
 
+void MainWindow::update_provider_sensitivity() {
+    const bool is_google = (config_.provider == ApiProvider::Google);
+
+    // Google builds the URL internally from the model name; the endpoint field is irrelevant.
+    set_pair_visible(endpoint_label_, endpoint_entry_, !is_google);
+
+    // Only the API key field for the active provider is shown.
+    set_pair_visible(api_key_label_, api_key_entry_, !is_google);
+    set_pair_visible(google_api_key_label_, google_api_key_entry_, is_google);
+
+    gtk_entry_set_placeholder_text(
+        GTK_ENTRY(model_entry_),
+        is_google ? "gemini-2.5-flash" : "gpt-4o-mini");
+}
+
 void MainWindow::handle_history_tab_toggled() {
     if (updating_drawer_buttons_) {
         return;
@@ -562,9 +622,16 @@ void MainWindow::handle_new_chat_clicked() {
 }
 
 void MainWindow::populate_settings_fields() {
+    updating_settings_ = true;
+
+    gtk_combo_box_set_active(
+        GTK_COMBO_BOX(provider_combo_),
+        config_.provider == ApiProvider::Google ? 1 : 0);
+
     gtk_entry_set_text(GTK_ENTRY(endpoint_entry_), config_.endpoint_url.c_str());
     gtk_entry_set_text(GTK_ENTRY(model_entry_), config_.model.c_str());
     gtk_entry_set_text(GTK_ENTRY(api_key_entry_), config_.api_key.c_str());
+    gtk_entry_set_text(GTK_ENTRY(google_api_key_entry_), config_.google_api_key.c_str());
     gtk_spin_button_set_value(
         GTK_SPIN_BUTTON(max_context_spin_), static_cast<gdouble>(config_.max_context_tokens));
     gtk_spin_button_set_value(
@@ -572,12 +639,21 @@ void MainWindow::populate_settings_fields() {
     gtk_spin_button_set_value(
         GTK_SPIN_BUTTON(max_rpm_spin_), static_cast<gdouble>(config_.max_requests_per_minute));
     set_text_view_string(system_prompt_view_, config_.system_prompt);
+
+    updating_settings_ = false;
 }
 
 void MainWindow::pull_settings_from_fields() {
+    const gint provider_index =
+        gtk_combo_box_get_active(GTK_COMBO_BOX(provider_combo_));
+    config_.provider =
+        (provider_index == 1) ? ApiProvider::Google : ApiProvider::OpenAI;
+
     config_.endpoint_url = trim_copy(gtk_entry_get_text(GTK_ENTRY(endpoint_entry_)));
     config_.model = trim_copy(gtk_entry_get_text(GTK_ENTRY(model_entry_)));
     config_.api_key = trim_copy(gtk_entry_get_text(GTK_ENTRY(api_key_entry_)));
+    config_.google_api_key =
+        trim_copy(gtk_entry_get_text(GTK_ENTRY(google_api_key_entry_)));
     config_.max_context_tokens =
         static_cast<std::size_t>(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(max_context_spin_)));
     config_.reserved_output_tokens = static_cast<std::size_t>(
@@ -664,6 +740,7 @@ void MainWindow::set_busy(bool busy) {
 
 void MainWindow::handle_save_settings_clicked() {
     pull_settings_from_fields();
+    update_provider_sensitivity();
     refresh_context_status();
 
     if (config_.save_to_file(config_path_)) {
@@ -801,6 +878,28 @@ void MainWindow::on_history_row_activated(GtkListBox*, GtkListBoxRow* row, gpoin
     if (raw_id != nullptr) {
         static_cast<MainWindow*>(user_data)->handle_conversation_selected(raw_id);
     }
+}
+
+void MainWindow::on_provider_changed(GtkComboBox*, gpointer user_data) {
+    auto* self = static_cast<MainWindow*>(user_data);
+
+    // Ignore the signal fired while populating fields at startup.
+    if (self->updating_settings_) {
+        return;
+    }
+
+    const gint provider_index =
+        gtk_combo_box_get_active(GTK_COMBO_BOX(self->provider_combo_));
+    self->config_.provider =
+        (provider_index == 1) ? ApiProvider::Google : ApiProvider::OpenAI;
+
+    // Only visibility changes here; do NOT read or reset other fields.
+    self->update_provider_sensitivity();
+}
+
+gboolean MainWindow::on_spin_scroll_blocked(GtkWidget*, GdkEventScroll*, gpointer) {
+    // Consume the scroll event so the spin value never changes by hovering + wheel.
+    return TRUE;
 }
 
 gboolean MainWindow::on_input_key_press(GtkWidget*, GdkEventKey* event, gpointer user_data) {

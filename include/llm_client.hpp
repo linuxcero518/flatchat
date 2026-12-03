@@ -19,7 +19,7 @@ struct LlmResponse {
     std::size_t completion_tokens = 0;
 };
 
-// Sends OpenAI-compatible chat completion requests using libcurl.
+// Sends chat completion requests using libcurl, supporting OpenAI and Google formats.
 class LlmClient {
 public:
     LlmClient() = default;

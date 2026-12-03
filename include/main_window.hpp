@@ -48,6 +48,7 @@ private:
     void apply_css();
     void populate_settings_fields();
     void pull_settings_from_fields();
+    void update_provider_sensitivity();
     void render_full_history();
     void rebuild_history_list();
     void append_message_widget(const ChatMessage& message);
@@ -75,6 +76,8 @@ private:
     static gboolean on_worker_reply_idle(gpointer user_data);
     static gboolean on_worker_title_idle(gpointer user_data);
     static gboolean on_scroll_to_bottom_idle(gpointer user_data);
+    static void on_provider_changed(GtkComboBox* combo, gpointer user_data);
+    static gboolean on_spin_scroll_blocked(GtkWidget* widget, GdkEventScroll* event, gpointer user_data);
 
     GtkApplication* app_ = nullptr;
     std::filesystem::path config_path_;
@@ -85,6 +88,7 @@ private:
     LlmClient llm_client_;
     bool request_in_flight_ = false;
     bool updating_drawer_buttons_ = false;
+    bool updating_settings_ = false;
     DrawerPage active_drawer_page_ = DrawerPage::None;
 
     // Top-level widgets
@@ -107,9 +111,19 @@ private:
     GtkWidget* clear_history_button_ = nullptr;
 
     // Settings drawer widgets
+    GtkWidget* provider_combo_ = nullptr;
+
+    GtkWidget* endpoint_label_ = nullptr;
     GtkWidget* endpoint_entry_ = nullptr;
+
     GtkWidget* model_entry_ = nullptr;
+
+    GtkWidget* api_key_label_ = nullptr;
     GtkWidget* api_key_entry_ = nullptr;
+
+    GtkWidget* google_api_key_label_ = nullptr;
+    GtkWidget* google_api_key_entry_ = nullptr;
+
     GtkWidget* max_context_spin_ = nullptr;
     GtkWidget* reserved_output_spin_ = nullptr;
     GtkWidget* max_rpm_spin_ = nullptr;
